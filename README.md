@@ -81,4 +81,4 @@ Uninstalling removes `~/.gemini/config/plugins/agy-paper-studio` and leaves the 
 
 ## License
 
-MIT
+[MIT + No Capture (MITNC-1.1)](LICENSE)
