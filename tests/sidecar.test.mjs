@@ -54,7 +54,7 @@ test('rejects non-loopback Host and Origin headers', async () => {
   }
 });
 
-test('proxies GET and POST while rewriting loopback Origin for upstream', async () => {
+test('serves /healthz and proxies GET/POST while rewriting loopback Origin', async () => {
   let seenOrigin = null;
   let seenHost = null;
   let seenBody = '';
@@ -88,6 +88,10 @@ test('proxies GET and POST while rewriting loopback Origin for upstream', async 
   const proxyPort = await listen(proxy);
 
   try {
+    const hz = await fetch(`http://127.0.0.1:${proxyPort}/healthz`);
+    assert.equal(hz.status, 200);
+    assert.deepEqual(await hz.json(), { ok: true });
+
     const res = await fetch(`http://127.0.0.1:${proxyPort}/api/action`, {
       method: 'POST',
       headers: {
@@ -108,10 +112,37 @@ test('proxies GET and POST while rewriting loopback Origin for upstream', async 
   }
 });
 
-test('enforces optional sidecar auth token and accepts query token cookie exchange', async () => {
-  const mockBackend = http.createServer((_req, res) => {
-    res.writeHead(200, { 'content-type': 'text/html' });
-    res.end('<html>ok</html>');
+test('allows static assets, injects fetch token into HTML, and gates /api/* with token', async () => {
+  let seenOrigin = null;
+  const mockBackend = http.createServer((req, res) => {
+    seenOrigin = req.headers.origin;
+    if (req.url === '/') {
+      const html = '<!doctype html><html><head><title>PS</title></head><body>ok</body></html>';
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'content-length': Buffer.byteLength(html) });
+      res.end(html);
+      return;
+    }
+    if (req.url === '/style.css') {
+      res.writeHead(200, { 'content-type': 'text/css' });
+      res.end('body{color:#fff}');
+      return;
+    }
+    if (req.url === '/app.js') {
+      res.writeHead(200, { 'content-type': 'application/javascript' });
+      res.end('export const ok=true;');
+      return;
+    }
+    if (req.url.split('?')[0] === '/api/health') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    if (req.method === 'POST' && req.url === '/api/action') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    res.writeHead(404).end('not found');
   });
   const mockPort = await listen(mockBackend);
   const proxy = createProxyServer({
@@ -122,19 +153,50 @@ test('enforces optional sidecar auth token and accepts query token cookie exchan
   const proxyPort = await listen(proxy);
 
   try {
-    const unauth = await fetch(`http://127.0.0.1:${proxyPort}/`);
+    // Static assets load cleanly without token (sandboxed iframes drop cookies)
+    const css = await fetch(`http://127.0.0.1:${proxyPort}/style.css`);
+    assert.equal(css.status, 200);
+    assert.match(await css.text(), /body\{color:#fff\}/);
+
+    const js = await fetch(`http://127.0.0.1:${proxyPort}/app.js`);
+    assert.equal(js.status, 200);
+
+    // HTML shell injects X-Sidecar-Token fetch wrapper with accurate content-length
+    const page = await fetch(`http://127.0.0.1:${proxyPort}/`);
+    assert.equal(page.status, 200);
+    const html = await page.text();
+    assert.match(html, /X-Sidecar-Token/);
+    assert.match(html, /secret-token-123/);
+    assert.equal(Number(page.headers.get('content-length')), Buffer.byteLength(html, 'utf8'));
+
+    // /api/* rejects missing token
+    const unauth = await fetch(`http://127.0.0.1:${proxyPort}/api/health`);
     assert.equal(unauth.status, 401);
 
-    const withQuery = await fetch(`http://127.0.0.1:${proxyPort}/?token=secret-token-123`);
+    // /api/* accepts X-Sidecar-Token
+    const withHdr = await fetch(`http://127.0.0.1:${proxyPort}/api/health`, {
+      headers: { 'x-sidecar-token': 'secret-token-123' },
+    });
+    assert.equal(withHdr.status, 200);
+
+    // Sandboxed Origin: null works with valid token and rewrites Origin upstream
+    const nullOriginPost = await fetch(`http://127.0.0.1:${proxyPort}/api/action`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        origin: 'null',
+        'x-sidecar-token': 'secret-token-123',
+      },
+      body: JSON.stringify({ op: 'ping' }),
+    });
+    assert.equal(nullOriginPost.status, 200);
+    assert.equal(seenOrigin, `http://127.0.0.1:${mockPort}`);
+
+    // Query token exchange still sets cookie
+    const withQuery = await fetch(`http://127.0.0.1:${proxyPort}/api/health?token=secret-token-123`);
     assert.equal(withQuery.status, 200);
     const setCookie = withQuery.headers.get('set-cookie') || '';
     assert.match(setCookie, /agy_paper_studio_token=secret-token-123/);
-
-    const cookiePair = setCookie.split(';')[0];
-    const withCookie = await fetch(`http://127.0.0.1:${proxyPort}/`, {
-      headers: { cookie: cookiePair },
-    });
-    assert.equal(withCookie.status, 200);
   } finally {
     await close(proxy);
     await close(mockBackend);
