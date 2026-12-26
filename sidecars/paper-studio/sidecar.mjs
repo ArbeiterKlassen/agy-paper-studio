@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import http from 'node:http';
-import { dirname } from 'node:path';
+import { homedir } from 'node:os';
+import { dirname, join } from 'node:path';
 import process from 'node:process';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
@@ -22,6 +23,7 @@ const HOP_BY_HOP = new Set([
 ]);
 const COOKIE_NAME = 'agy_paper_studio_token';
 const CORS_ALLOW_HEADERS = 'Content-Type, X-Sidecar-Token, X-Antigravity-Sidecar-Token, Authorization';
+const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 
 function getCliArg(prefix) {
   for (const arg of process.argv.slice(2)) {
@@ -79,10 +81,15 @@ export function isLoopbackOrigin(rawOrigin) {
   }
 }
 
-function isSandboxedSidecarOrigin(rawOrigin) {
+export function isSandboxedSidecarOrigin(rawOrigin) {
   if (!rawOrigin || typeof rawOrigin !== 'string') return false;
   const trimmed = rawOrigin.trim().toLowerCase();
-  return trimmed === 'null' || trimmed.startsWith('sidecar://');
+  return (
+    trimmed === 'null' ||
+    trimmed.startsWith('sidecar://') ||
+    trimmed.startsWith('plugin://') ||
+    trimmed.startsWith('vscode-webview://')
+  );
 }
 
 function safeTokenEquals(a, b) {
@@ -133,18 +140,135 @@ function checkToken(req, expectedToken) {
   return { ok: false, setCookie: false };
 }
 
-function buildFetchTokenScript(token) {
-  const safeToken = JSON.stringify(token).replace(/<\//g, '<\\/');
-  return `<script>(function(){const T=${safeToken};const F=window.fetch.bind(window);window.fetch=function(input,init){try{const raw=typeof input==='string'?input:(input instanceof URL?input.href:(input&&input.url||''));const u=new URL(raw,location.href);if(u.origin===location.origin&&u.pathname.startsWith('/api/')){const o=Object.assign({},init);const h=new Headers(o.headers||(input instanceof Request?input.headers:undefined));if(!h.has('X-Sidecar-Token'))h.set('X-Sidecar-Token',T);o.headers=h;return F(input,o);}}catch(_){}return F(input,init);};})();</script>`;
+let cachedPreloadJs = null;
+function loadPreloadJs(env = process.env) {
+  if (cachedPreloadJs !== null) return cachedPreloadJs;
+  const appDataDir = (env.ANTIGRAVITY_APP_DATA_DIR || '').trim();
+  const candidates = [
+    appDataDir ? join(appDataDir, 'sidecar_sdk', 'preload.js') : '',
+    appDataDir ? join(appDataDir, 'lib', 'node_modules', 'sidecar_sdk', 'preload.js') : '',
+    join(homedir(), '.gemini', 'antigravity', 'lib', 'node_modules', 'sidecar_sdk', 'preload.js'),
+  ].filter(Boolean);
+  for (const candidate of candidates) {
+    try {
+      if (existsSync(candidate)) {
+        const text = readFileSync(candidate, 'utf8');
+        if (text.trim()) {
+          cachedPreloadJs = text;
+          return cachedPreloadJs;
+        }
+      }
+    } catch {
+      // try next candidate
+    }
+  }
+  cachedPreloadJs = '/* sidecar preload fallback */\n';
+  return cachedPreloadJs;
 }
 
-export function injectTokenScript(html, token) {
-  if (!token) return html;
-  const script = buildFetchTokenScript(token);
-  if (/<head[^>]*>/i.test(html)) {
-    return html.replace(/<head[^>]*>/i, (m) => `${m}${script}`);
+export function buildBridgeScript(fallbackToken) {
+  const tokenJson = JSON.stringify(fallbackToken || '');
+  return `(function () {
+  var fallbackToken = ${tokenJson};
+  function resolveToken() {
+    try {
+      var injected = window.__ANTIGRAVITY_SIDECAR_CONFIG__;
+      if (injected && typeof injected.token === 'string' && injected.token) return injected.token;
+    } catch (_) {}
+    try {
+      var rawSearch = (typeof window.__ANTIGRAVITY_SIDECAR_SEARCH__ === 'string' && window.__ANTIGRAVITY_SIDECAR_SEARCH__)
+        ? window.__ANTIGRAVITY_SIDECAR_SEARCH__
+        : (window.location && window.location.search) || '';
+      var search = rawSearch && rawSearch.charAt(0) !== '?' ? '?' + rawSearch : rawSearch;
+      var q = new URLSearchParams(search).get('token');
+      if (q) return q;
+    } catch (_) {}
+    return fallbackToken || '';
   }
-  return `${script}${html}`;
+
+  // Guard history.replaceState / pushState inside sandboxed or opaque iframes.
+  try {
+    var origReplace = window.history.replaceState.bind(window.history);
+    var origPush = window.history.pushState.bind(window.history);
+    window.history.replaceState = function (state, title, url) {
+      try {
+        return origReplace(state, title, url);
+      } catch (_) {
+        if (typeof url === 'string' && url.charAt(0) === '#') {
+          try { window.location.hash = url; } catch (__) {}
+        }
+      }
+    };
+    window.history.pushState = function (state, title, url) {
+      try {
+        return origPush(state, title, url);
+      } catch (_) {
+        if (typeof url === 'string' && url.charAt(0) === '#') {
+          try { window.location.hash = url; } catch (__) {}
+        }
+      }
+    };
+  } catch (_) {}
+
+  // Attach X-Sidecar-Token automatically on same-origin /api/* fetch calls.
+  if (typeof window.fetch === 'function') {
+    var origFetch = window.fetch.bind(window);
+    window.fetch = function (input, init) {
+      try {
+        var raw = typeof input === 'string'
+          ? input
+          : (input instanceof URL ? input.href : (input && input.url) || '');
+        var u = new URL(raw, window.location.href);
+        if (u.origin === window.location.origin && u.pathname.indexOf('/api/') === 0) {
+          var token = resolveToken();
+          if (token) {
+            var nextInit = Object.assign({}, init);
+            var headers = new Headers(nextInit.headers || (input instanceof Request ? input.headers : undefined));
+            if (!headers.has('X-Sidecar-Token')) headers.set('X-Sidecar-Token', token);
+            nextInit.headers = headers;
+            return origFetch(input, nextInit);
+          }
+        }
+      } catch (_) {}
+      return origFetch(input, init);
+    };
+  }
+
+  // Diagnostic fallback if an uncaught error prevents the panel from booting.
+  var errors = [];
+  window.addEventListener('error', function (ev) {
+    errors.push(String((ev && ev.message) || (ev && ev.error) || 'Script error'));
+  });
+  window.addEventListener('unhandledrejection', function (ev) {
+    errors.push(String((ev && ev.reason && (ev.reason.message || ev.reason)) || 'Unhandled rejection'));
+  });
+  window.setTimeout(function () {
+    try {
+      var topbar = document.getElementById('ps-topbar');
+      var view = document.getElementById('ps-view');
+      if (topbar && topbar.children.length === 0 && view) {
+        var text = view.textContent || '';
+        if (text.indexOf('正在读取工程') !== -1 || !text.trim()) {
+          var msg = errors.length ? errors.join('\\n') : '前端脚本未能完成初始化（4s 超时）。请检查控制台报错或重载面板。';
+          view.innerHTML = '';
+          var box = document.createElement('div');
+          box.style.cssText = 'margin:16px;padding:14px 16px;border-radius:8px;border:1px solid #b45309;background:rgba(180,83,9,0.12);color:#fde68a;font:13px/1.6 system-ui,sans-serif;white-space:pre-wrap;word-break:break-word;';
+          box.textContent = 'Paper Studio 加载诊断：\\n' + msg;
+          view.appendChild(box);
+        }
+      }
+    } catch (_) {}
+  }, 4000);
+})();
+`;
+}
+
+export function injectBridgeScripts(html) {
+  const tags = '<script src="/preload.js"></script><script src="/_agy_bridge.js"></script>';
+  if (/<head[^>]*>/i.test(html)) {
+    return html.replace(/<head[^>]*>/i, (m) => `${m}${tags}`);
+  }
+  return `${tags}${html}`;
 }
 
 export async function checkBackendHealth(host, port, timeoutMs = 2000) {
@@ -322,7 +446,7 @@ export function createProxyServer(options = {}) {
     const loopbackOrigin = hasOrigin && isLoopbackOrigin(originHeader);
     const sandboxedOrigin = hasOrigin && isSandboxedSidecarOrigin(originHeader);
 
-    if (hasOrigin && !loopbackOrigin && !(authToken && sandboxedOrigin)) {
+    if (hasOrigin && !loopbackOrigin && !sandboxedOrigin) {
       sendJson(res, 403, { ok: false, code: 'BAD_ORIGIN', message: 'Only loopback origins are allowed.' });
       return;
     }
@@ -334,29 +458,60 @@ export function createProxyServer(options = {}) {
       res.setHeader('access-control-allow-headers', CORS_ALLOW_HEADERS);
     }
 
-    if (req.method === 'OPTIONS') {
+    const method = String(req.method || 'GET').toUpperCase();
+    if (method === 'OPTIONS') {
       res.writeHead(204);
       res.end();
       return;
     }
 
     const reqUrl = req.url || '/';
-    const pathOnly = reqUrl.split('?')[0];
+    const targetUrl = new URL(reqUrl, upstreamOrigin);
+    if (targetUrl.origin !== upstreamOrigin) {
+      sendJson(res, 400, { ok: false, code: 'BAD_URL', message: 'Invalid request path.' });
+      return;
+    }
+    const pathOnly = targetUrl.pathname;
 
-    if (req.method === 'GET' && pathOnly === '/healthz') {
+    if (method === 'GET' && pathOnly === '/healthz') {
       sendJson(res, 200, { ok: true });
       return;
     }
 
+    if ((method === 'GET' || method === 'HEAD') && pathOnly === '/preload.js') {
+      const body = Buffer.from(loadPreloadJs(), 'utf8');
+      res.writeHead(200, {
+        'content-type': 'text/javascript; charset=utf-8',
+        'content-length': String(body.byteLength),
+        'cache-control': 'no-store',
+        'x-content-type-options': 'nosniff',
+      });
+      res.end(method === 'HEAD' ? undefined : body);
+      return;
+    }
+
+    if ((method === 'GET' || method === 'HEAD') && pathOnly === '/_agy_bridge.js') {
+      const body = Buffer.from(buildBridgeScript(authToken), 'utf8');
+      res.writeHead(200, {
+        'content-type': 'text/javascript; charset=utf-8',
+        'content-length': String(body.byteLength),
+        'cache-control': 'no-store',
+        'x-content-type-options': 'nosniff',
+      });
+      res.end(method === 'HEAD' ? undefined : body);
+      return;
+    }
+
     const isApi = pathOnly.startsWith('/api/');
-    const auth = isApi ? checkToken(req, authToken) : { ok: true, setCookie: false };
+    const isMutating = !SAFE_METHODS.has(method);
+    const auth = isMutating ? checkToken(req, authToken) : { ok: true, setCookie: false };
     if (!auth.ok) {
       sendJson(res, 401, { ok: false, code: 'UNAUTHORIZED', message: 'Missing or invalid sidecar token.' });
       return;
     }
 
-    // Never let an unverified sandboxed/null Origin hit mutating endpoints without a token
-    if (sandboxedOrigin && !authToken) {
+    // Never let an unverified sandboxed/null Origin hit mutating endpoints without a token.
+    if (isMutating && sandboxedOrigin && !authToken) {
       sendJson(res, 403, { ok: false, code: 'BAD_ORIGIN', message: 'Only loopback origins are allowed.' });
       return;
     }
@@ -365,7 +520,7 @@ export function createProxyServer(options = {}) {
       await ensureBackend();
     } catch (err) {
       const msg = err?.message || String(err);
-      if (req.method === 'GET' && !isApi) {
+      if (method === 'GET' && !isApi) {
         sendDiagnosticHtml(res, 503, msg, config);
       } else {
         sendJson(res, 503, { ok: false, code: 'BACKEND_UNAVAILABLE', message: msg });
@@ -373,25 +528,23 @@ export function createProxyServer(options = {}) {
       return;
     }
 
-    const targetUrl = new URL(reqUrl, upstreamOrigin);
-    if (targetUrl.origin !== upstreamOrigin) {
-      sendJson(res, 400, { ok: false, code: 'BAD_URL', message: 'Invalid request path.' });
-      return;
-    }
+    // Never leak the sidecar auth token upstream.
+    targetUrl.searchParams.delete('token');
+    const upstreamPath = `${targetUrl.pathname}${targetUrl.search}`;
 
-    const mightInjectHtml = Boolean(authToken && req.method === 'GET' && !isApi);
+    const mightInjectHtml = Boolean(method === 'GET' && !isApi);
     const proxyReq = http.request(
       {
         protocol: 'http:',
         hostname: config.host,
         port: config.port,
-        method: req.method,
-        path: `${targetUrl.pathname}${targetUrl.search}`,
+        method,
+        path: upstreamPath,
         headers: buildUpstreamHeaders(
           req.headers,
           upstreamHost,
           upstreamOrigin,
-          loopbackOrigin || (Boolean(authToken) && sandboxedOrigin),
+          loopbackOrigin || sandboxedOrigin,
           mightInjectHtml
         ),
       },
@@ -425,7 +578,7 @@ export function createProxyServer(options = {}) {
         proxyRes.on('data', (chunk) => chunks.push(chunk));
         proxyRes.on('end', () => {
           const html = Buffer.concat(chunks).toString('utf8');
-          const injected = injectTokenScript(html, authToken);
+          const injected = injectBridgeScripts(html);
           const bodyBuf = Buffer.from(injected, 'utf8');
           delete resHeaders['content-length'];
           delete resHeaders['Content-Length'];
@@ -446,7 +599,7 @@ export function createProxyServer(options = {}) {
 
     proxyReq.on('error', (err) => {
       if (!res.headersSent) {
-        if (req.method === 'GET' && !isApi) {
+        if (method === 'GET' && !isApi) {
           sendDiagnosticHtml(res, 502, err.message, config);
         } else {
           sendJson(res, 502, { ok: false, code: 'UPSTREAM_ERROR', message: err.message });
