@@ -55,8 +55,13 @@ New-Item -ItemType Directory -Path $TargetDir -Force | Out-Null
 foreach ($item in @('plugin.json', 'mcp_config.json', 'assets', 'scripts', 'sidecars', 'skills', 'README.md', 'LICENSE')) {
   $src = Join-Path $PSScriptRoot $item
   $dst = Join-Path $TargetDir $item
-  if (Test-Path -LiteralPath $dst) { Remove-Item -LiteralPath $dst -Recurse -Force }
-  if (Test-Path -LiteralPath $src) { Copy-Item -LiteralPath $src -Destination $dst -Recurse -Force }
+  if (Test-Path -LiteralPath $src) {
+    if (Test-Path -LiteralPath $src -PathType Container) {
+      Copy-Item -LiteralPath $src -Destination $TargetDir -Recurse -Force
+    } else {
+      Copy-Item -LiteralPath $src -Destination $dst -Force
+    }
+  }
 }
 
 # 4. Write local runtime config (ignored by git)
