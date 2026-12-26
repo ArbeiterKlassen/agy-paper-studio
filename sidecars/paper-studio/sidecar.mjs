@@ -9,6 +9,7 @@ import process from 'node:process';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { resolveConfig } from '../../scripts/config.mjs';
+import { createEsmBundler } from '../../scripts/esm-bundler.mjs';
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1']);
 const HOP_BY_HOP = new Set([
@@ -263,12 +264,18 @@ export function buildBridgeScript(fallbackToken) {
 `;
 }
 
-export function injectBridgeScripts(html) {
+export function injectBridgeScripts(html, hasPublicBundle = false) {
   const tags = '<script src="/preload.js"></script><script src="/_agy_bridge.js"></script>';
-  if (/<head[^>]*>/i.test(html)) {
-    return html.replace(/<head[^>]*>/i, (m) => `${m}${tags}`);
+  let out = /<head[^>]*>/i.test(html)
+    ? html.replace(/<head[^>]*>/i, (m) => `${m}${tags}`)
+    : `${tags}${html}`;
+  if (hasPublicBundle) {
+    out = out.replace(
+      /<script\s+type=["']module["']\s+src=["']\/app\.js["']\s*><\/script>/i,
+      '<script src="/_agy_app_bundle.js"></script>'
+    );
   }
-  return `${tags}${html}`;
+  return out;
 }
 
 export async function checkBackendHealth(host, port, timeoutMs = 2000) {
@@ -431,6 +438,9 @@ export function createProxyServer(options = {}) {
   const config = options.config || resolveConfig();
   const authToken = options.authToken ?? resolveAuthToken();
   const ensureBackend = options.ensureBackend || createBackendEnsurer(config);
+  const publicDir = config.panelEntry ? join(dirname(config.panelEntry), 'public') : '';
+  const hasPublicBundle = Boolean(publicDir && existsSync(join(publicDir, 'app.js')));
+  const bundler = options.bundler || (hasPublicBundle ? createEsmBundler(publicDir) : null);
   const upstreamHost = `${config.host}:${config.port}`;
   const upstreamOrigin = `http://${upstreamHost}`;
 
@@ -499,6 +509,23 @@ export function createProxyServer(options = {}) {
         'x-content-type-options': 'nosniff',
       });
       res.end(method === 'HEAD' ? undefined : body);
+      return;
+    }
+
+    if ((method === 'GET' || method === 'HEAD') && pathOnly === '/_agy_app_bundle.js' && bundler) {
+      try {
+        const bundled = bundler.bundle('/app.js');
+        const body = Buffer.from(bundled, 'utf8');
+        res.writeHead(200, {
+          'content-type': 'text/javascript; charset=utf-8',
+          'content-length': String(body.byteLength),
+          'cache-control': 'no-store',
+          'x-content-type-options': 'nosniff',
+        });
+        res.end(method === 'HEAD' ? undefined : body);
+      } catch (err) {
+        sendJson(res, 500, { ok: false, code: 'BUNDLE_ERROR', message: err?.message || String(err) });
+      }
       return;
     }
 
@@ -578,7 +605,7 @@ export function createProxyServer(options = {}) {
         proxyRes.on('data', (chunk) => chunks.push(chunk));
         proxyRes.on('end', () => {
           const html = Buffer.concat(chunks).toString('utf8');
-          const injected = injectBridgeScripts(html);
+          const injected = injectBridgeScripts(html, Boolean(bundler));
           const bodyBuf = Buffer.from(injected, 'utf8');
           delete resHeaders['content-length'];
           delete resHeaders['Content-Length'];
