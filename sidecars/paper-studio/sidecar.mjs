@@ -21,6 +21,7 @@ const HOP_BY_HOP = new Set([
   'upgrade',
 ]);
 const COOKIE_NAME = 'agy_paper_studio_token';
+const CORS_ALLOW_HEADERS = 'Content-Type, X-Sidecar-Token, X-Antigravity-Sidecar-Token, Authorization';
 
 function getCliArg(prefix) {
   for (const arg of process.argv.slice(2)) {
@@ -78,6 +79,12 @@ export function isLoopbackOrigin(rawOrigin) {
   }
 }
 
+function isSandboxedSidecarOrigin(rawOrigin) {
+  if (!rawOrigin || typeof rawOrigin !== 'string') return false;
+  const trimmed = rawOrigin.trim().toLowerCase();
+  return trimmed === 'null' || trimmed.startsWith('sidecar://');
+}
+
 function safeTokenEquals(a, b) {
   if (!a || !b) return false;
   const bufA = Buffer.from(a, 'utf8');
@@ -99,28 +106,45 @@ function parseCookies(cookieHeader) {
   return out;
 }
 
-function checkToken(req, expectedToken) {
-  if (!expectedToken) return { ok: true, setCookie: false };
-  const headerToken = req.headers['x-antigravity-sidecar-token'];
-  if (typeof headerToken === 'string' && safeTokenEquals(headerToken.trim(), expectedToken)) {
-    return { ok: true, setCookie: false };
+function extractToken(req) {
+  for (const name of ['x-sidecar-token', 'x-antigravity-sidecar-token']) {
+    const val = req.headers[name];
+    if (typeof val === 'string' && val.trim()) return { token: val.trim(), fromQuery: false };
   }
   const auth = req.headers.authorization;
   if (typeof auth === 'string' && auth.toLowerCase().startsWith('bearer ')) {
-    if (safeTokenEquals(auth.slice(7).trim(), expectedToken)) {
-      return { ok: true, setCookie: false };
-    }
+    const val = auth.slice(7).trim();
+    if (val) return { token: val, fromQuery: false };
   }
   const url = new URL(req.url || '/', 'http://127.0.0.1');
-  const queryToken = url.searchParams.get('token');
-  if (queryToken && safeTokenEquals(queryToken.trim(), expectedToken)) {
-    return { ok: true, setCookie: true };
-  }
+  const queryToken = (url.searchParams.get('token') || '').trim();
+  if (queryToken) return { token: queryToken, fromQuery: true };
   const cookies = parseCookies(req.headers.cookie);
-  if (cookies[COOKIE_NAME] && safeTokenEquals(cookies[COOKIE_NAME], expectedToken)) {
-    return { ok: true, setCookie: false };
+  if (cookies[COOKIE_NAME]) return { token: cookies[COOKIE_NAME], fromQuery: false };
+  return { token: '', fromQuery: false };
+}
+
+function checkToken(req, expectedToken) {
+  if (!expectedToken) return { ok: true, setCookie: false };
+  const { token, fromQuery } = extractToken(req);
+  if (token && safeTokenEquals(token, expectedToken)) {
+    return { ok: true, setCookie: fromQuery };
   }
   return { ok: false, setCookie: false };
+}
+
+function buildFetchTokenScript(token) {
+  const safeToken = JSON.stringify(token).replace(/<\//g, '<\\/');
+  return `<script>(function(){const T=${safeToken};const F=window.fetch.bind(window);window.fetch=function(input,init){try{const raw=typeof input==='string'?input:(input instanceof URL?input.href:(input&&input.url||''));const u=new URL(raw,location.href);if(u.origin===location.origin&&u.pathname.startsWith('/api/')){const o=Object.assign({},init);const h=new Headers(o.headers||(input instanceof Request?input.headers:undefined));if(!h.has('X-Sidecar-Token'))h.set('X-Sidecar-Token',T);o.headers=h;return F(input,o);}}catch(_){}return F(input,init);};})();</script>`;
+}
+
+export function injectTokenScript(html, token) {
+  if (!token) return html;
+  const script = buildFetchTokenScript(token);
+  if (/<head[^>]*>/i.test(html)) {
+    return html.replace(/<head[^>]*>/i, (m) => `${m}${script}`);
+  }
+  return `${script}${html}`;
 }
 
 export async function checkBackendHealth(host, port, timeoutMs = 2000) {
@@ -261,16 +285,20 @@ function sendDiagnosticHtml(res, status, message, config) {
   res.end(html);
 }
 
-function buildUpstreamHeaders(reqHeaders, upstreamHost, upstreamOrigin, hasOrigin) {
+function buildUpstreamHeaders(reqHeaders, upstreamHost, upstreamOrigin, rewriteOrigin, forceIdentity) {
   const out = {};
   for (const [k, v] of Object.entries(reqHeaders)) {
     const lk = k.toLowerCase();
     if (HOP_BY_HOP.has(lk) || lk === 'host' || lk === 'origin') continue;
+    if (forceIdentity && lk === 'accept-encoding') continue;
     if (v !== undefined) out[k] = v;
   }
   out.host = upstreamHost;
-  if (hasOrigin) {
+  if (rewriteOrigin) {
     out.origin = upstreamOrigin;
+  }
+  if (forceIdentity) {
+    out['accept-encoding'] = 'identity';
   }
   return out;
 }
@@ -291,14 +319,45 @@ export function createProxyServer(options = {}) {
 
     const originHeader = req.headers.origin;
     const hasOrigin = originHeader !== undefined && String(originHeader).trim() !== '';
-    if (hasOrigin && !isLoopbackOrigin(originHeader)) {
+    const loopbackOrigin = hasOrigin && isLoopbackOrigin(originHeader);
+    const sandboxedOrigin = hasOrigin && isSandboxedSidecarOrigin(originHeader);
+
+    if (hasOrigin && !loopbackOrigin && !(authToken && sandboxedOrigin)) {
       sendJson(res, 403, { ok: false, code: 'BAD_ORIGIN', message: 'Only loopback origins are allowed.' });
       return;
     }
 
-    const auth = checkToken(req, authToken);
+    if (hasOrigin) {
+      res.setHeader('access-control-allow-origin', String(originHeader).trim());
+      res.setHeader('vary', 'Origin');
+      res.setHeader('access-control-allow-methods', 'GET, HEAD, POST, OPTIONS');
+      res.setHeader('access-control-allow-headers', CORS_ALLOW_HEADERS);
+    }
+
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+
+    const reqUrl = req.url || '/';
+    const pathOnly = reqUrl.split('?')[0];
+
+    if (req.method === 'GET' && pathOnly === '/healthz') {
+      sendJson(res, 200, { ok: true });
+      return;
+    }
+
+    const isApi = pathOnly.startsWith('/api/');
+    const auth = isApi ? checkToken(req, authToken) : { ok: true, setCookie: false };
     if (!auth.ok) {
       sendJson(res, 401, { ok: false, code: 'UNAUTHORIZED', message: 'Missing or invalid sidecar token.' });
+      return;
+    }
+
+    // Never let an unverified sandboxed/null Origin hit mutating endpoints without a token
+    if (sandboxedOrigin && !authToken) {
+      sendJson(res, 403, { ok: false, code: 'BAD_ORIGIN', message: 'Only loopback origins are allowed.' });
       return;
     }
 
@@ -306,8 +365,7 @@ export function createProxyServer(options = {}) {
       await ensureBackend();
     } catch (err) {
       const msg = err?.message || String(err);
-      const pathOnly = (req.url || '/').split('?')[0];
-      if (req.method === 'GET' && !pathOnly.startsWith('/api/')) {
+      if (req.method === 'GET' && !isApi) {
         sendDiagnosticHtml(res, 503, msg, config);
       } else {
         sendJson(res, 503, { ok: false, code: 'BACKEND_UNAVAILABLE', message: msg });
@@ -315,12 +373,13 @@ export function createProxyServer(options = {}) {
       return;
     }
 
-    const targetUrl = new URL(req.url || '/', upstreamOrigin);
+    const targetUrl = new URL(reqUrl, upstreamOrigin);
     if (targetUrl.origin !== upstreamOrigin) {
       sendJson(res, 400, { ok: false, code: 'BAD_URL', message: 'Invalid request path.' });
       return;
     }
 
+    const mightInjectHtml = Boolean(authToken && req.method === 'GET' && !isApi);
     const proxyReq = http.request(
       {
         protocol: 'http:',
@@ -328,7 +387,13 @@ export function createProxyServer(options = {}) {
         port: config.port,
         method: req.method,
         path: `${targetUrl.pathname}${targetUrl.search}`,
-        headers: buildUpstreamHeaders(req.headers, upstreamHost, upstreamOrigin, hasOrigin),
+        headers: buildUpstreamHeaders(
+          req.headers,
+          upstreamHost,
+          upstreamOrigin,
+          loopbackOrigin || (Boolean(authToken) && sandboxedOrigin),
+          mightInjectHtml
+        ),
       },
       (proxyRes) => {
         const resHeaders = {};
@@ -341,15 +406,47 @@ export function createProxyServer(options = {}) {
           const prev = resHeaders['set-cookie'];
           resHeaders['set-cookie'] = Array.isArray(prev) ? [...prev, cookie] : prev ? [prev, cookie] : [cookie];
         }
-        res.writeHead(proxyRes.statusCode || 502, resHeaders);
-        proxyRes.pipe(res);
+
+        const ct = String(proxyRes.headers['content-type'] || '').toLowerCase();
+        const encoding = String(proxyRes.headers['content-encoding'] || '').toLowerCase();
+        const shouldInject =
+          mightInjectHtml &&
+          proxyRes.statusCode === 200 &&
+          ct.includes('text/html') &&
+          (!encoding || encoding === 'identity');
+
+        if (!shouldInject) {
+          res.writeHead(proxyRes.statusCode || 502, resHeaders);
+          proxyRes.pipe(res);
+          return;
+        }
+
+        const chunks = [];
+        proxyRes.on('data', (chunk) => chunks.push(chunk));
+        proxyRes.on('end', () => {
+          const html = Buffer.concat(chunks).toString('utf8');
+          const injected = injectTokenScript(html, authToken);
+          const bodyBuf = Buffer.from(injected, 'utf8');
+          delete resHeaders['content-length'];
+          delete resHeaders['Content-Length'];
+          resHeaders['content-length'] = String(bodyBuf.byteLength);
+          resHeaders['cache-control'] = 'no-store';
+          res.writeHead(proxyRes.statusCode || 200, resHeaders);
+          res.end(bodyBuf);
+        });
+        proxyRes.on('error', (err) => {
+          if (!res.headersSent) {
+            sendDiagnosticHtml(res, 502, err.message, config);
+          } else {
+            res.destroy(err);
+          }
+        });
       }
     );
 
     proxyReq.on('error', (err) => {
       if (!res.headersSent) {
-        const pathOnly = (req.url || '/').split('?')[0];
-        if (req.method === 'GET' && !pathOnly.startsWith('/api/')) {
+        if (req.method === 'GET' && !isApi) {
           sendDiagnosticHtml(res, 502, err.message, config);
         } else {
           sendJson(res, 502, { ok: false, code: 'UPSTREAM_ERROR', message: err.message });
