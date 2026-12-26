@@ -1,7 +1,7 @@
 {
   "name": "agy-paper-studio",
   "displayName": "Paper Studio",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Antigravity Sidecar panel and MCP integration for Paper Studio — shares a single local Paper Studio backend process (127.0.0.1:7717) across Codex, DeepSeek Harness, and Antigravity.",
   "logo": "assets/logo.svg",
   "author": {
